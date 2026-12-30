@@ -18,6 +18,10 @@ type selfStats struct {
 	DropsOversize    atomic.Uint64
 	DropsFlushFailed atomic.Uint64
 	DropsShutdown    atomic.Uint64
+	// DropsTooLarge counts events the gateway answered 413 to on their own,
+	// even without their `data`. Distinct from flush_failed: nothing is wrong
+	// with the gateway, the event cannot be made to fit its limit.
+	DropsTooLarge atomic.Uint64
 	// DropsUnroutedMissing counts datagrams dropped because no `_project`
 	// was set and no DefaultProject pipeline is registered (multi-tenant
 	// keys file only, MESH0_API_KEY unset).
@@ -91,6 +95,7 @@ type dropStats struct {
 	Oversize        uint64 `json:"oversize"`
 	FlushFailed     uint64 `json:"flush_failed"`
 	Shutdown        uint64 `json:"shutdown"`
+	TooLarge        uint64 `json:"too_large"`
 	RoutingClosed   uint64 `json:"routing_closed,omitempty"`
 	UnroutedMissing uint64 `json:"unrouted_missing_project,omitempty"`
 	UnroutedUnknown uint64 `json:"unrouted_unknown_project,omitempty"`
@@ -130,6 +135,7 @@ type pipelineStats struct {
 	DropsOversize      atomic.Uint64
 	DropsFlushFailed   atomic.Uint64
 	DropsShutdown      atomic.Uint64
+	DropsTooLarge      atomic.Uint64
 	LastEventFlushMs   atomic.Int64
 }
 
@@ -162,6 +168,7 @@ func (s *pipelineStats) snapshot() projectStatsSnapshot {
 			Oversize:      s.DropsOversize.Load(),
 			FlushFailed:   s.DropsFlushFailed.Load(),
 			Shutdown:      s.DropsShutdown.Load(),
+			TooLarge:      s.DropsTooLarge.Load(),
 			RoutingClosed: s.DropsRoutingClosed.Load(),
 			MissingToken:  s.DropsMissingToken.Load(),
 		},
@@ -187,6 +194,7 @@ func (s *selfStats) snapshot() statsSnapshot {
 			Oversize:        s.DropsOversize.Load(),
 			FlushFailed:     s.DropsFlushFailed.Load(),
 			Shutdown:        s.DropsShutdown.Load(),
+			TooLarge:        s.DropsTooLarge.Load(),
 			RoutingClosed:   s.DropsRoutingClosed.Load(),
 			UnroutedMissing: s.DropsUnroutedMissing.Load(),
 			UnroutedUnknown: s.DropsUnroutedUnknown.Load(),

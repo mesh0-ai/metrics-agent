@@ -25,7 +25,7 @@ default 1 MB), stamps a
    newest datagram and increments `drops.queue_full` rather than stalling
    the read loop.
 2. **Never lose silently.** Every drop has a counter visible at `/stats`:
-   `parse_error`, `oversize`, `queue_full`, `flush_failed`. Operators must be
+   `parse_error`, `oversize`, `queue_full`, `flush_failed`, `too_large`. Operators must be
    able to attribute loss to a specific layer without scraping logs.
 3. **Be cheap.** Pooled 64 KB read buffers, atomic counters on hot paths, no
    per-event re-marshalling — batches are concatenated from the original
@@ -34,6 +34,8 @@ default 1 MB), stamps a
 4. **Fail the right batches.** Retry only on transient gateway responses
    (network errors, 408, 429, 5xx) with exponential backoff + jitter; drop
    client-error 4xx immediately so a bad batch cannot wedge the pipeline.
+   A 413 is the exception: split the refused part and send the halves. Parts
+   share the batch's retry budget, and an accepted part is never resent.
 5. **Drain on shutdown.** SIGTERM closes the UDS socket (and unlinks the
    socket file), the batcher emits its final partial batch, and the
    flusher gets `MESH0_SHUTDOWN_GRACE_MS` to finish in-flight POSTs

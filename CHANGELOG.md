@@ -2,6 +2,20 @@
 
 All notable changes to this project are documented here.
 
+## Unreleased
+
+- **Fixed: a batch the gateway answers `413` to is split, not dropped.** The
+  agent caps a batch at 10 MB, but the gateway's limit is set per deployment and
+  can be far lower (mesh0's default is 1 MiB), so a large batch was refused and
+  every event in it thrown away as `flush_failed`. The refused part is now
+  halved until it fits. Accepted parts are not resent, all parts keep the
+  batch's credential, and they share its one retry budget. A single event still
+  too large is sent without its `data`, with `attributes.payload_dropped: true`.
+- **Added: `drops.too_large`** (top level and per project): an event refused
+  with `413` on its own, even without its `data`.
+- **Changed:** when a batch has been split, a non-retryable 4xx on one part
+  drops that part only. `batches_sent` counts each accepted part.
+
 ## 0.4.0
 
 - **Added: inline per-datagram credentials (`_token`).** A datagram may carry

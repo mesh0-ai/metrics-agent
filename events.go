@@ -27,12 +27,14 @@ const (
 // MESH0_MAX_BATCH must not exceed this.
 const MaxEventsPerBatch = 5000
 
-// MaxBatchBytes is the server-side body limit (10 MB). The batcher will
+// MaxBatchBytes bounds a batch before the first attempt. The batcher will
 // pre-flush if appending the next event would push us past this. With
 // max_event_bytes near MaxBatchBytes batches degrade to one event each
-// (expected, not a bug); the effective per-event cap is
-// min(max_event_bytes, MaxBatchBytes), since a single event larger than
-// MaxBatchBytes would produce a one-event batch the gateway 413s.
+// (expected, not a bug).
+//
+// It is NOT the server's limit, which is set per deployment
+// (MAX_JSON_BODY_BYTES) and can be lower: the flusher splits a batch the
+// gateway answers 413 to, whatever the limit is.
 const MaxBatchBytes = 10 * 1024 * 1024
 
 // rawDatagram is one UDS-DGRAM payload destined for the JSON event path. The bytes
@@ -339,4 +341,45 @@ func encodeEventBatch(batch EventBatch) []byte {
 	out := make([]byte, buf.Len())
 	copy(out, buf.Bytes())
 	return out
+}
+
+// encodedBatchLen is len(encodeEventBatch(...)) without encoding.
+func encodedBatchLen(events []json.RawMessage) int {
+	n := len(eventsPrefix) + len(eventsSuffix) + max(len(events)-1, 0)
+	for _, ev := range events {
+		n += len(ev)
+	}
+	return n
+}
+
+// stripEventData returns the event without its top-level `data` and with
+// `attributes.payload_dropped: true`, the marker Xano's own emitter leaves when
+// it drops a payload, so a reader sees that there was one. Every other member
+// keeps its value. ok is false when there is no `data` to give up, or when
+// `attributes` is not an object and cannot carry the marker.
+func stripEventData(ev json.RawMessage) (json.RawMessage, bool) {
+	var event, attrs map[string]json.RawMessage
+	if err := json.Unmarshal(ev, &event); err != nil {
+		return nil, false
+	}
+	if _, has := event["data"]; !has {
+		return nil, false
+	}
+	if raw, has := event["attributes"]; has {
+		if err := json.Unmarshal(raw, &attrs); err != nil {
+			return nil, false
+		}
+	}
+	if attrs == nil {
+		attrs = map[string]json.RawMessage{}
+	}
+	attrs["payload_dropped"] = json.RawMessage("true")
+	raw, err := json.Marshal(attrs)
+	if err != nil {
+		return nil, false
+	}
+	delete(event, "data")
+	event["attributes"] = raw
+	out, err := json.Marshal(event)
+	return out, err == nil
 }
