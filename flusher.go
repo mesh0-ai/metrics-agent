@@ -126,13 +126,6 @@ func (f *eventsFlusher) run() {
 	}
 }
 
-// batchPart is a run of a batch's events that travels as one POST. stripped
-// marks a lone event already reduced to its attributes.
-type batchPart struct {
-	events   []json.RawMessage
-	stripped bool
-}
-
 // send delivers one batch. Every event in it ends in exactly one counter:
 // events_sent, drops.too_large, drops.flush_failed or drops.shutdown.
 //
@@ -161,18 +154,18 @@ func (f *eventsFlusher) send(batch EventBatch) {
 	// so a limit raised on the server is picked up at once.
 	maxBytes, maxEvents := 0, 0
 	// Last in, first out, so the events go in order.
-	pending := []batchPart{{events: batch.Events}}
+	pending := [][]json.RawMessage{batch.Events}
 	for len(pending) > 0 {
 		part := pending[len(pending)-1]
 		pending = pending[:len(pending)-1]
-		n := len(part.events)
+		n := len(part)
 
-		if n > 1 && (maxEvents > 0 && n > maxEvents || maxBytes > 0 && encodedBatchLen(part.events) > maxBytes) {
-			pending = append(pending, batchPart{events: part.events[n/2:]}, batchPart{events: part.events[:n/2]})
+		if n > 1 && (maxEvents > 0 && n > maxEvents || maxBytes > 0 && encodedBatchLen(part) > maxBytes) {
+			pending = append(pending, part[n/2:], part[:n/2])
 			continue
 		}
 
-		err := f.sendPart(part.events, key, &retries)
+		err := f.sendPart(part, key, &retries)
 		var tooLarge *tooLargeErr
 		switch {
 		case err == nil:
@@ -190,23 +183,21 @@ func (f *eventsFlusher) send(batch EventBatch) {
 				maxEvents = tooLarge.maxEvents
 			}
 			if n > 1 {
-				pending = append(pending, batchPart{events: part.events[n/2:]}, batchPart{events: part.events[:n/2]})
+				pending = append(pending, part[n/2:], part[:n/2])
 				continue
 			}
-			if !part.stripped {
-				if ev, ok := stripEventData(part.events[0]); ok {
-					f.log.Warn("event too large for the gateway, sending it without its data",
-						"bytes", len(part.events[0]), "err", err)
-					pending = append(pending, batchPart{events: []json.RawMessage{ev}, stripped: true})
-					continue
-				}
+			if ev, ok := stripEventData(part[0]); ok {
+				f.log.Warn("event too large for the gateway, sending it without its data",
+					"bytes", len(part[0]), "err", err)
+				pending = append(pending, []json.RawMessage{ev})
+				continue
 			}
 			f.stats.DropsTooLarge.Add(1)
 			if f.pipelineStats != nil {
 				f.pipelineStats.DropsTooLarge.Add(1)
 			}
 			f.log.Warn("event too large for the gateway even without its data, dropping it",
-				"bytes", len(part.events[0]), "err", err)
+				"bytes", len(part[0]), "err", err)
 		default:
 			// Any other 4xx says this body is bad, not the batch's other parts.
 			f.dropUnsent(part, nil, err, false)
@@ -262,10 +253,10 @@ func (f *eventsFlusher) sendPart(events []json.RawMessage, key string, retries *
 // dropped: drops.shutdown when the shutdown context cut the send short,
 // drops.flush_failed otherwise. Splitting the two lets operators distinguish a
 // wedged gateway from a hard shutdown.
-func (f *eventsFlusher) dropUnsent(part batchPart, rest []batchPart, err error, cancelled bool) {
-	n := len(part.events)
+func (f *eventsFlusher) dropUnsent(part []json.RawMessage, rest [][]json.RawMessage, err error, cancelled bool) {
+	n := len(part)
 	for _, p := range rest {
-		n += len(p.events)
+		n += len(p)
 	}
 	if cancelled {
 		f.stats.DropsShutdown.Add(uint64(n))

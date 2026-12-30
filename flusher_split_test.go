@@ -171,6 +171,22 @@ func TestSplitDeliversEveryEventOnce(t *testing.T) {
 	}
 }
 
+// Both limits bind, and the answer that names one says nothing of the other:
+// 50 tiny events (too many), then 50 of 3 KB (too big, seven of them).
+func TestSplitRemembersBothLimits(t *testing.T) {
+	g := newLimitGateway(t, 20_000, 10)
+	f := newSplitFlusher(t, g.URL, 0)
+	b := sizedBatch(100, 3000)
+	copy(b.Events, sizedBatch(50, 1).Events)
+	f.send(b)
+	if got := g.ids(); !reflect.DeepEqual(got, wantIDs(100)) {
+		t.Errorf("accepted %v, want 0..99 once each in order", got)
+	}
+	if g.refused != 2 {
+		t.Errorf("%d refusals, want one per limit", g.refused)
+	}
+}
+
 func TestSplitLoneEventLosesItsData(t *testing.T) {
 	g := newLimitGateway(t, 2000, 5000)
 	f := newSplitFlusher(t, g.URL, 0)
@@ -254,17 +270,19 @@ func TestSplitRetriesOnlyTheFailedPart(t *testing.T) {
 
 func TestSplitPartsShareOneRetryBudget(t *testing.T) {
 	g := newLimitGateway(t, 1<<20, 2) // eight events: four parts
+	firstTried := false
 	g.fail = func(events []map[string]any) int {
-		if has(events, "0") {
+		if has(events, "0") && firstTried {
 			return 0
 		}
+		firstTried = true
 		return http.StatusServiceUnavailable
 	}
 	f := newSplitFlusher(t, g.URL, 1)
 	f.send(sizedBatch(8, 10))
-	// The refused whole, the accepted first part, then the second part twice
-	// (one retry). The last two parts are not tried against a gateway that has
-	// used up the batch's budget.
+	// The refused whole (the split names its limit), the first part twice (the
+	// batch's one retry), then the second part once: it gets no retry of its
+	// own, and the last two parts are not tried at all.
 	if g.requests != 4 {
 		t.Errorf("%d requests, want 4", g.requests)
 	}
