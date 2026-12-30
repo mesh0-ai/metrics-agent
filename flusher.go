@@ -199,7 +199,8 @@ func (f *eventsFlusher) send(batch EventBatch) {
 			f.log.Warn("event too large for the gateway even without its data, dropping it",
 				"bytes", len(part[0]), "err", err)
 		default:
-			// Any other 4xx says this body is bad, not the batch's other parts.
+			// A 400 is about this body only. A 401 or 402 will refuse the other
+			// parts too, at one request each, and mesh0 counts those refusals.
 			f.dropUnsent(part, nil, err, false)
 		}
 	}

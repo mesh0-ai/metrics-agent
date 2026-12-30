@@ -23,7 +23,8 @@ const (
 	MaxMaxEventBytes = 16 * 1024 * 1024
 )
 
-// MaxEventsPerBatch is the absolute server-side ceiling. The configurable
+// MaxEventsPerBatch is mesh0's default ceiling (a deployment can set its own;
+// the flusher splits a batch refused for it). The configurable
 // MESH0_MAX_BATCH must not exceed this.
 const MaxEventsPerBatch = 5000
 
