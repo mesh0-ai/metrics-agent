@@ -96,12 +96,23 @@ Body: {"events":[{...}, ...]}
 ```
 
 - `200 {accepted: N}` — all good
-- `4xx` (other than 429) — log + drop batch, no retry
-- `429` / `5xx` — retry with exponential backoff + jitter
-  (250ms × 2^attempt, capped at 5s, ±50% jitter), drop after
-  `MESH0_MAX_RETRIES` and increment `drops.flush_failed`
+- `413` — split the refused batch in half and send each half, repeating until
+  it fits (straight to a fitting size when the answer names `max_bytes` or
+  `max_events`). Only the refused part is split, so accepted events are never
+  sent twice, and a split uses up no retry. A single event that is still too
+  large is sent once without its `data` and with
+  `attributes.payload_dropped: true`; refused even then, that one event is
+  dropped as `drops.too_large`
+- other `4xx` (except 408 and 429) — log + drop what that request carried, no
+  retry
+- `408` / `429` / `5xx` / network error — retry with exponential backoff +
+  jitter (250ms × 2^attempt, capped at 5s, ±50% jitter), drop after
+  `MESH0_MAX_RETRIES` and increment `drops.flush_failed`. The budget belongs
+  to the batch: its split parts share it
 
-Server limits (matched client-side): batch ≤ 5000 events, body ≤ 10 MB.
+The agent caps a batch at 5000 events and 10 MB before sending. The server's
+own limits are set per deployment and can be lower; the `413` rule above covers
+the difference.
 
 ## Quick start (Docker)
 
@@ -192,10 +203,10 @@ All knobs are environment variables.
 | `MESH0_LISTEN_PATH`       | `/run/mesh0/agent.sock`| UDS-DGRAM bind path (≤103 bytes — `sun_path` cap). Parent dir is `MkdirAll`'d; stale socket files are unlinked on startup; bind fails if `chmod 0666` is rejected. |
 | `MESH0_HEALTH_ADDR`       | `:8126`                | HTTP health/stats bind. Empty disables.    |
 | `MESH0_BATCH_WINDOW_MS`   | `200`                  | Max age of an event before its batch flushes. |
-| `MESH0_MAX_BATCH`         | `500`                  | Max events per batch (≤ 5000 server cap).  |
+| `MESH0_MAX_BATCH`         | `500`                  | Max events per batch (≤ 5000).  |
 | `MESH0_MAX_EVENT_BYTES`   | `1048576` (1 MB)       | Per-datagram size ceiling. Range `[1024, 16777216]`. Datagrams larger than this are dropped (`drops.oversize`). The listener allocates a single pooled read buffer of this size + 1 byte; raising it enlarges the agent's resident memory floor. Senders (and on Linux, `net.core.{wmem,rmem}_max`) must also permit datagrams of this size. |
 | `MESH0_QUEUE_SIZE`        | `2000`                 | **Process-wide** bounded queue depth between the listener and the per-project demuxer. Worst-case in-flight memory in the shared queue is `QUEUE_SIZE × MESH0_MAX_EVENT_BYTES`, *independent of the number of registered projects*. Each project additionally owns a 16-slot handoff buffer, so total worst-case in-flight memory is `(QUEUE_SIZE + 16 × registered_projects) × MESH0_MAX_EVENT_BYTES`. The handoff term is dominated by `QUEUE_SIZE` at modest project counts but grows linearly with the number of registered projects — at 4096 projects with 1 MB events the handoff buffers alone account for ~64 GB worst-case, so deployments running that many projects should also lower `MESH0_MAX_EVENT_BYTES` and size the sidecar's memory limit accordingly. Size `QUEUE_SIZE` to match your sidecar's memory limit. |
-| `MESH0_MAX_RETRIES`       | `4`                    | Retry budget per batch on 429/5xx/network. |
+| `MESH0_MAX_RETRIES`       | `4`                    | Retry budget per batch on 408/429/5xx/network, shared by the parts of a batch split on a 413. |
 | `MESH0_SHUTDOWN_GRACE_MS` | `15000`                | Max wait for in-flight flushes on exit.    |
 | `MESH0_KEYS_POLL_MS`      | `30000`                | How often the agent re-reads `MESH0_KEYS_FILE` on its own, independent of `SIGHUP`. Range `[0, 3600000]`; `0` disables polling (SIGHUP-only). Unchanged contents are a quiet no-op. Needed on Kubernetes, where Secret volume updates propagate asynchronously and an externally-sent `SIGHUP` can race the mount. Ignored when `MESH0_KEYS_FILE` is unset. |
 | `MESH0_MAX_PROJECTS`      | `0` (unlimited)        | Cap on registered pipelines (incl. `_default`). Range `[0, 4096]`; **`0` disables the cap** and is the default. Each pipeline costs two goroutines, an `http.Client`, and a 16-slot handoff buffer (`16 × MAX_EVENT_BYTES` worst case), so a cap guards against a misconfigured keys file with one entry per request-id. It is **off by default because the failure mode is all-or-nothing**: a keys file is written wholesale by a control plane, so a legitimate file that exceeds the cap has its *entire* contents rejected and the agent routes nothing at all — `install` fails fast, and a reload is rejected, keeps the previous table, and bumps `keys_reload_failures`. Set a positive value only if you want that guard and have sized it against your own keys file. |
@@ -343,7 +354,7 @@ The agent exposes a small HTTP server on `MESH0_HEALTH_ADDR` (default `:8126`):
   ```json
   {
     "events_received":   123456,
-    "events_dropped":    {"parse_error": 12, "queue_full": 3, "oversize": 0, "flush_failed": 0, "shutdown": 0, "routing_closed": 0, "unrouted_missing_project": 0, "unrouted_unknown_project": 0, "bad_token": 0, "missing_token": 0},
+    "events_dropped":    {"parse_error": 12, "queue_full": 3, "oversize": 0, "flush_failed": 0, "shutdown": 0, "too_large": 0, "routing_closed": 0, "unrouted_missing_project": 0, "unrouted_unknown_project": 0, "bad_token": 0, "missing_token": 0},
     "batches_sent":      247,
     "events_sent":       123087,
     "last_flush_age_ms": 180,
@@ -354,7 +365,7 @@ The agent exposes a small HTTP server on `MESH0_HEALTH_ADDR` (default `:8126`):
     "by_project": {
       "workspace-42": {
         "events_received": 89000, "events_sent": 88950, "batches_sent": 178,
-        "events_dropped":  {"parse_error": 0, "queue_full": 0, "oversize": 0, "flush_failed": 50, "shutdown": 0, "routing_closed": 0},
+        "events_dropped":  {"parse_error": 0, "queue_full": 0, "oversize": 0, "flush_failed": 50, "shutdown": 0, "too_large": 0, "routing_closed": 0},
         "last_flush_age_ms": 180
       }
     }
@@ -366,6 +377,12 @@ The agent exposes a small HTTP server on `MESH0_HEALTH_ADDR` (default `:8126`):
     the pipeline finishes draining. `flush_failed` is reserved for true
     gateway failures (retry-exhausted 5xx/429, or non-retryable 4xx) so
     operators can distinguish "gateway broken" from "we shut down."
+  - `events_dropped.too_large` counts events the gateway answered `413` to on
+    their own, even without their `data`. An event delivered without its
+    `data` is not a drop: it counts as sent and carries
+    `attributes.payload_dropped: true`.
+  - `batches_sent` counts accepted POSTs, so a split batch counts once per
+    part.
   - `events_dropped.routing_closed` counts datagrams that landed on a
     pipeline retired by a SIGHUP reload between routing-lookup and queue
     send. Distinct from `queue_full` so a reload churn doesn't masquerade
@@ -395,8 +412,9 @@ it. Four loss points, all observable in `/stats`:
    (only visible in `by_project`, not the top-level counter) indicates
    one project's 16-slot handoff buffer is full while the shared queue
    still has capacity — a single project's batcher/flusher is wedged.
-3. **Flush failures** (`drops.flush_failed`) — gateway 4xx (non-429),
-   or 429/5xx after `MESH0_MAX_RETRIES`.
+3. **Flush failures** (`drops.flush_failed`) — gateway 4xx (other than 408,
+   413 and 429), or 408/429/5xx/network errors after `MESH0_MAX_RETRIES`. An
+   event too large for the gateway on its own is `drops.too_large` instead.
 4. **Unrouted** (`drops.unrouted_missing_project`,
    `drops.unrouted_unknown_project`) — multi-tenant only. Datagrams with
    no `_project` (and no `MESH0_API_KEY` fallback) or with a `_project`
